@@ -13,6 +13,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
+import android.view.InputEvent;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
 import android.view.WindowManager;
@@ -31,8 +32,6 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "PillDT2L";
     private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
-    private static final String EDGE_HANDLER_CLASS =
-            "com.android.systemui.navigationbar.gestural.EdgeBackGestureHandler";
 
     private static final int STATE_IDLE = 0;
     private static final int STATE_WAIT_SECOND_DOWN = 1;
@@ -43,24 +42,28 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final int GO_TO_SLEEP_REASON_POWER_BUTTON = 4;
     // 单次点击最大按压时长：避开圈定即搜长按阈值
     private static final long MAX_TAP_DURATION_MS = 280L;
-    // 如需横屏看视频/打游戏防误触，可改为 true
     private static final boolean DISABLE_IN_LANDSCAPE = false;
 
     private static final AtomicBoolean HOOKED = new AtomicBoolean(false);
 
-    // 状态机（严格单入口回调，无多线程竞争，全程零 GC）
-    private int mState = STATE_IDLE;
+    private final Object mStateLock = new Object();
+    private volatile int mState = STATE_IDLE;
     private long mDownTime = 0L;
     private long mFirstUpTime = 0L;
     private float mDownX = 0f;
     private float mDownY = 0f;
+
+    // 多 InputEventReceiver 实例事件去重
+    private int mLastAction = -1;
+    private long mLastDownTime = -1L;
+    private long mLastEventTime = -1L;
 
     private volatile Context mAppContext;
     private boolean mConfigInitialized = false;
     private float mTouchSlopSq = 1200f;
     private float mDoubleTapSlopSq = 10000f;
     private long mDoubleTapTimeout = 300L;
-    private float mBottomZoneHeightPx = 90f;
+    private float mBottomZoneHeightPx = 120f;
 
     private int mCachedOrientation = Configuration.ORIENTATION_UNDEFINED;
     private int mCachedScreenWidthDp = 0;
@@ -85,49 +88,56 @@ public class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
+        // 1. 可靠捕获 Application Context（每个进程仅执行一次）
         try {
-            Class<?> edgeHandlerClass = XposedHelpers.findClassIfExists(
-                    EDGE_HANDLER_CLASS, lpparam.classLoader);
-            if (edgeHandlerClass == null) {
-                XposedBridge.log(TAG + ": EdgeBackGestureHandler not found");
+            Class<?> appClass = XposedHelpers.findClassIfExists(
+                    "android.app.Application", lpparam.classLoader);
+            if (appClass != null) {
+                XposedHelpers.findAndHookMethod(appClass, "onCreate", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (mAppContext == null && param.thisObject instanceof Context) {
+                            Context ctx = ((Context) param.thisObject).getApplicationContext();
+                            mAppContext = (ctx != null) ? ctx : (Context) param.thisObject;
+                            initConfigIfNeeded(mAppContext);
+                        }
+                    }
+                });
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 2. 单点挂钩框架层 InputEventReceiver.dispatchInputEvent（不受 SystemUIGoogle R8 混淆影响）
+        try {
+            Class<?> receiverClass = XposedHelpers.findClassIfExists(
+                    "android.view.InputEventReceiver", lpparam.classLoader);
+            if (receiverClass == null) {
+                XposedBridge.log(TAG + ": InputEventReceiver not found");
                 return;
             }
 
-            XC_MethodHook edgeHook = new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (mAppContext == null && param.thisObject != null) {
-                        extractContextFromHandler(param.thisObject);
-                    }
-                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof MotionEvent) {
-                        observeMotionEvent((MotionEvent) param.args[0]);
-                    }
-                }
-            };
-
-            // 单入口精准拦截：优先 onMotionEvent，找不到再降级到 onInputEvent，彻底杜绝重复触发
             Set<XC_MethodHook.Unhook> hooks = XposedBridge.hookAllMethods(
-                    edgeHandlerClass, "onMotionEvent", edgeHook);
-            if (hooks.isEmpty()) {
-                hooks = XposedBridge.hookAllMethods(edgeHandlerClass, "onInputEvent", edgeHook);
-            }
-            if (hooks.isEmpty()) {
-                XposedBridge.log(TAG + ": no motion hook target found");
-            }
+                    receiverClass, "dispatchInputEvent", new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args == null) {
+                                return;
+                            }
+                            for (int i = 0, len = param.args.length; i < len; i++) {
+                                Object arg = param.args[i];
+                                if (arg instanceof MotionEvent) {
+                                    observeMotionEvent((MotionEvent) arg);
+                                    break;
+                                } else if (arg instanceof InputEvent) {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+
+            XposedBridge.log(TAG + ": hooked InputEventReceiver.dispatchInputEvent (" + hooks.size() + ")");
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": hook failed: " + t);
-        }
-    }
-
-    private void extractContextFromHandler(Object handler) {
-        try {
-            Object ctxObj = XposedHelpers.getObjectField(handler, "mContext");
-            if (ctxObj instanceof Context) {
-                Context ctx = ((Context) ctxObj).getApplicationContext();
-                mAppContext = (ctx != null) ? ctx : (Context) ctxObj;
-                initConfigIfNeeded(mAppContext);
-            }
-        } catch (Throwable ignored) {
         }
     }
 
@@ -160,13 +170,13 @@ public class MainHook implements IXposedHookLoadPackage {
         Resources res = context.getResources();
         if (res != null) {
             DisplayMetrics dm = res.getDisplayMetrics();
-            float minH = dpToPx(26f, dm);
-            float maxH = dpToPx(34f, dm);
-            float defaultH = dpToPx(30f, dm);
+            float minH = dpToPx(36f, dm);
+            float maxH = dpToPx(44f, dm);
+            float defaultH = dpToPx(40f, dm);
 
             int resId = res.getIdentifier("navigation_bar_gesture_height", "dimen", "android");
             if (resId != 0) {
-                float gestureH = res.getDimension(resId) + dpToPx(4f, dm);
+                float gestureH = res.getDimension(resId) + dpToPx(8f, dm);
                 mBottomZoneHeightPx = Math.max(minH, Math.min(maxH, gestureH));
             } else {
                 mBottomZoneHeightPx = defaultH;
@@ -178,74 +188,98 @@ public class MainHook implements IXposedHookLoadPackage {
     private void observeMotionEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
 
-        // 120Hz 滑动零开销短路
+        // 无锁极速短路：平时 120Hz 滑动零开销、零竞争
         if (action != MotionEvent.ACTION_DOWN && mState <= STATE_WAIT_SECOND_DOWN) {
             return;
         }
 
-        long eventTime = ev.getEventTime();
-        float rawX = ev.getRawX();
-        float rawY = ev.getRawY();
+        boolean shouldLock = false;
+        Context lockCtx = null;
 
-        switch (action) {
-            case MotionEvent.ACTION_DOWN: {
-                if (!isTouchOnPill(getContext(), rawX, rawY)) {
-                    resetState();
-                    return;
-                }
+        synchronized (mStateLock) {
+            if (action != MotionEvent.ACTION_DOWN && mState <= STATE_WAIT_SECOND_DOWN) {
+                return;
+            }
 
-                if (mState == STATE_WAIT_SECOND_DOWN) {
-                    long interval = eventTime - mFirstUpTime;
-                    if (interval >= 15L
-                            && interval <= mDoubleTapTimeout
-                            && distanceSq(rawX, rawY, mDownX, mDownY) <= mDoubleTapSlopSq) {
-                        mState = STATE_SECOND_DOWN;
-                        mDownTime = eventTime;
-                        mDownX = rawX;
-                        mDownY = rawY;
+            long downTime = ev.getDownTime();
+            long eventTime = ev.getEventTime();
+
+            if (action == mLastAction && downTime == mLastDownTime && eventTime == mLastEventTime) {
+                return;
+            }
+            mLastAction = action;
+            mLastDownTime = downTime;
+            mLastEventTime = eventTime;
+
+            float rawX = ev.getRawX();
+            float rawY = ev.getRawY();
+
+            switch (action) {
+                case MotionEvent.ACTION_DOWN: {
+                    if (!isTouchOnPill(getContext(), rawX, rawY)) {
+                        resetStateLocked();
                         return;
                     }
+
+                    if (mState == STATE_WAIT_SECOND_DOWN) {
+                        long interval = eventTime - mFirstUpTime;
+                        if (interval >= 15L
+                                && interval <= mDoubleTapTimeout
+                                && distanceSq(rawX, rawY, mDownX, mDownY) <= mDoubleTapSlopSq) {
+                            mState = STATE_SECOND_DOWN;
+                            mDownTime = eventTime;
+                            mDownX = rawX;
+                            mDownY = rawY;
+                            return;
+                        }
+                    }
+
+                    mState = STATE_FIRST_DOWN;
+                    mDownTime = eventTime;
+                    mDownX = rawX;
+                    mDownY = rawY;
+                    break;
                 }
 
-                mState = STATE_FIRST_DOWN;
-                mDownTime = eventTime;
-                mDownX = rawX;
-                mDownY = rawY;
-                break;
-            }
-
-            case MotionEvent.ACTION_MOVE: {
-                if ((eventTime - mDownTime) > MAX_TAP_DURATION_MS
-                        || distanceSq(rawX, rawY, mDownX, mDownY) > mTouchSlopSq) {
-                    resetState();
+                case MotionEvent.ACTION_MOVE: {
+                    if ((eventTime - mDownTime) > MAX_TAP_DURATION_MS
+                            || distanceSq(rawX, rawY, mDownX, mDownY) > mTouchSlopSq) {
+                        resetStateLocked();
+                    }
+                    break;
                 }
-                break;
-            }
 
-            case MotionEvent.ACTION_UP: {
-                boolean validTap = (eventTime - mDownTime) <= MAX_TAP_DURATION_MS
-                        && distanceSq(rawX, rawY, mDownX, mDownY) <= mTouchSlopSq;
-                if (!validTap) {
-                    resetState();
-                } else if (mState == STATE_FIRST_DOWN) {
-                    mState = STATE_WAIT_SECOND_DOWN;
-                    mFirstUpTime = eventTime;
-                } else if (mState == STATE_SECOND_DOWN) {
-                    resetState();
-                    triggerScreenLock(getContext());
+                case MotionEvent.ACTION_UP: {
+                    boolean validTap = (eventTime - mDownTime) <= MAX_TAP_DURATION_MS
+                            && distanceSq(rawX, rawY, mDownX, mDownY) <= mTouchSlopSq;
+                    if (!validTap) {
+                        resetStateLocked();
+                    } else if (mState == STATE_FIRST_DOWN) {
+                        mState = STATE_WAIT_SECOND_DOWN;
+                        mFirstUpTime = eventTime;
+                    } else if (mState == STATE_SECOND_DOWN) {
+                        resetStateLocked();
+                        shouldLock = true;
+                        lockCtx = getContext();
+                    }
+                    break;
                 }
-                break;
-            }
 
-            case MotionEvent.ACTION_CANCEL:
-            case MotionEvent.ACTION_OUTSIDE:
-            case MotionEvent.ACTION_POINTER_DOWN: {
-                resetState();
-                break;
-            }
+                case MotionEvent.ACTION_CANCEL:
+                case MotionEvent.ACTION_OUTSIDE:
+                case MotionEvent.ACTION_POINTER_DOWN: {
+                    resetStateLocked();
+                    break;
+                }
 
-            default:
-                break;
+                default:
+                    break;
+            }
+        }
+
+        // 在锁外执行熄屏与震动，绝不阻塞输入分发线程
+        if (shouldLock) {
+            triggerScreenLock(lockCtx);
         }
     }
 
@@ -270,7 +304,6 @@ public class MainHook implements IXposedHookLoadPackage {
             updatePillBounds(ctx, res, config);
         }
 
-        // Y 轴优先短路
         return rawY >= mPillTop && rawY <= mPillBottom
                 && rawX >= mPillLeft && rawX <= mPillRight;
     }
@@ -324,7 +357,6 @@ public class MainHook implements IXposedHookLoadPackage {
                 return;
             }
 
-            // 轻震反馈（遵循系统触感设置）
             try {
                 if (mVibrator == null) {
                     mVibrator = ctx.getSystemService(Vibrator.class);
@@ -361,7 +393,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    private void resetState() {
+    private void resetStateLocked() {
         mState = STATE_IDLE;
         mDownTime = 0L;
         mFirstUpTime = 0L;
